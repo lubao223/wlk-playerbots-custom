@@ -1,0 +1,286 @@
+name: Build WLK Playerbots Windows
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build all 14 modules, or diagnose original 10 only"
+        type: choice
+        default: full
+        options:
+          - full
+          - original-only
+      parallel:
+        description: "Compiler jobs (2 or 3 recommended for 16 GB runner)"
+        type: choice
+        default: '3'
+        options:
+          - '2'
+          - '3'
+          - '4'
+
+permissions:
+  contents: read
+concurrency:
+  group: wlk-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ROOT: ${{ github.workspace }}
+      BUILD_MODE: ${{ inputs.mode }}
+      BUILD_JOBS: ${{ inputs.parallel }}
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Checkout workflow
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch exact SPP core and modules
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force logs | Out-Null
+          $records = [System.Collections.Generic.List[string]]::new()
+          function Get-Repo([string]$repo,[string]$dest,[string]$ref) {
+            if ($ref) {
+              git init $dest
+              if ($LASTEXITCODE) { throw "git init failed: $dest" }
+              git -C $dest remote add origin "https://github.com/$repo.git"
+              if ($LASTEXITCODE) { throw "git remote failed: $repo" }
+              git -C $dest fetch --depth 1 origin $ref
+              if ($LASTEXITCODE) { throw "git fetch failed: $repo $ref" }
+              git -C $dest checkout --detach FETCH_HEAD
+              if ($LASTEXITCODE) { throw "git checkout failed: $repo" }
+            } else {
+              # Resolve new modules to a snapshot from the original core's release date.
+              # Full history is needed for date selection; these four repositories are smaller.
+              git clone "https://github.com/$repo.git" $dest
+              if ($LASTEXITCODE) { throw "git clone failed: $repo" }
+              $ref = git -C $dest rev-list -1 --before="2026-12-20T00:00:00Z" HEAD
+              if ($LASTEXITCODE -or !$ref) { throw "No release-date commit found: $repo" }
+              git -C $dest checkout --detach $ref
+              if ($LASTEXITCODE) { throw "git checkout failed: $repo" }
+            }
+            $sha = git -C $dest rev-parse HEAD
+            if ($LASTEXITCODE -or !$sha) { throw "git rev-parse failed: $repo" }
+            $records.Add("$repo $sha")
+            Write-Host "$repo @ $sha"
+          }
+          Get-Repo 'mod-playerbots/azerothcore-wotlk' 'source' '020e207d73eb66a1b69abce654df262aba905259'
+          $modules = @(
+            @('mod-playerbots/mod-playerbots','mod-playerbots','43b4ac6485330712854280fb476ba8fbf5188350'),
+            @('azerothcore/mod-transmog','mod-transmog','25574d157283bce6dec72bc993aea00db7e508ba'),
+            @('azerothcore/mod-1v1-arena','mod-1v1-arena','5ef5708d031f3b02283e6e599aa655bd320d904e'),
+            @('azerothcore/mod-anticheat','mod-anticheat','41e983a4ae559c03512b1d65dbd814635cdc2d30'),
+            @('azerothcore/mod-promotion-azerothcore','mod-promotion-azerothcore','014ca5039b0af098c6d7c7b9076b173164e06f3d'),
+            @('ZhengPeiRu21/mod-reagent-bank','mod-reagent-bank','62c265338ceba10fb754394413e6c4c61cedf9de'),
+            @('lucafolloni/mod-account-vanity-pets','mod-account-vanity-pets','88ce0b0c6671bdfdcf0cda1caeea57fce31f0962'),
+            @('NathanHandley/mod-ah-bot-plus','mod-ah-bot-plus','f685832994c825f90aa5a3dc0e1620aa568e875b'),
+            @('azerothcore/mod-low-level-rbg','mod-low-level-rbg','dcb8989b0635fb6de0477818de2579de1930267f'),
+            @('azerothcore/mod-duel-reset','mod-duel-reset','36970cda980f4aa93104cc04a19afc45ee388131')
+          )
+          if ($env:BUILD_MODE -eq 'full') {
+            $modules += @(
+              @('azerothcore/mod-skip-dk-starting-area','mod-skip-dk-starting-area',''),
+              @('jrad7/mod-dungeon-clear','mod-dungeon-clear',''),
+              @('azerothcore/mod-ptr-template','mod-ptr-template',''),
+              @('azerothcore/mod-learn-spells','mod-learn-spells','')
+            )
+          }
+          foreach ($m in $modules) {
+            Get-Repo $m[0] "source/modules/$($m[1])" $m[2]
+          }
+          # Same Ninja compatibility patch disclosed by the official SPP SOURCE.txt.
+          $p = 'source/modules/CMakeLists.txt'
+          $before = [IO.File]::ReadAllText((Resolve-Path $p))
+          $after = $before.Replace('set(MSVC_CONFIGURATION_NAME $(ConfigurationName)/)', 'set(MSVC_CONFIGURATION_NAME "")')
+          if ($before -ne $after) {
+            [IO.File]::WriteAllText((Resolve-Path $p),$after)
+            $records.Add('Patch: modules/CMakeLists.txt: MSVC_CONFIGURATION_NAME empty for Ninja.')
+          }
+          $records | Set-Content logs/source-commits.txt -Encoding utf8
+          Get-Content logs/source-commits.txt
+          Get-PSDrive -PSProvider FileSystem
+
+      - name: Install and locate native dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Use a known compatible Boost release rather than the newest one.
+          $boost = 'C:\boost_1_83_0'
+          $boostExe = Join-Path $env:RUNNER_TEMP 'boost_1_83_0-msvc-14.3-64.exe'
+          $boostUrl = 'https://downloads.sourceforge.net/project/boost/boost-binaries/1.83.0/boost_1_83_0-msvc-14.3-64.exe'
+          if (!(Test-Path "$boost\boost\version.hpp")) {
+            curl.exe --fail --location --retry 4 --retry-delay 5 -o $boostExe $boostUrl
+            if ($LASTEXITCODE) { throw 'Boost download failed' }
+            if ((Get-Item $boostExe).Length -lt 100MB) { throw 'Boost installer unexpectedly small' }
+            $result = Start-Process -FilePath $boostExe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=$boost") -PassThru -Wait
+            if ($result.ExitCode -ne 0) { throw "Boost install failed: $($result.ExitCode)" }
+            Remove-Item $boostExe -Force
+          }
+          if (!(Test-Path "$boost\boost\version.hpp")) { throw 'Boost headers not found after install' }
+          $boostlib = Get-ChildItem $boost -Directory | Where-Object { $_.Name -match '^lib64' } | Select-Object -First 1
+          if (!$boostlib) { throw 'Boost x64 libraries not found' }
+
+          # Windows runner normally has MySQL 8.4 with the SDK files.
+          $mysqlCandidates = @()
+          if ($env:MYSQL_ROOT) { $mysqlCandidates += $env:MYSQL_ROOT }
+          $mysqlCandidates += @(Get-ChildItem 'C:\Program Files\MySQL' -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $mysql = $mysqlCandidates | Where-Object { (Test-Path "$_\include\mysql.h") -and (Test-Path "$_\lib\libmysql.lib") } | Select-Object -First 1
+          if (!$mysql) {
+            $zip = Join-Path $env:RUNNER_TEMP 'mysql-sdk.zip'
+            curl.exe --fail --location --retry 4 -o $zip 'https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.8-winx64.zip'
+            if ($LASTEXITCODE) { throw 'MySQL SDK download failed' }
+            7z x $zip "-oC:\mysql-sdk" -y
+            if ($LASTEXITCODE) { throw 'MySQL SDK extraction failed' }
+            Remove-Item $zip -Force
+            $mysql = Get-ChildItem 'C:\mysql-sdk' -Directory | Where-Object { (Test-Path "$($_.FullName)\include\mysql.h") -and (Test-Path "$($_.FullName)\lib\libmysql.lib") } | Select-Object -ExpandProperty FullName -First 1
+          }
+          if (!$mysql) { throw 'MySQL headers/import library not found' }
+
+          # Full OpenSSL developer libraries; do not use Git's bundled openssl.exe alone.
+          $opensslCandidates = @($env:OPENSSL_ROOT_DIR,'C:\Program Files\OpenSSL-Win64','C:\Program Files\OpenSSL','C:\OpenSSL-Win64') | Where-Object { $_ }
+          $openssl = $opensslCandidates | Where-Object { Test-Path "$_\include\openssl\ssl.h" } | Select-Object -First 1
+          if (!$openssl) {
+            choco install openssl --yes --no-progress
+            if ($LASTEXITCODE) { throw 'OpenSSL installation failed' }
+            $openssl = $opensslCandidates | Where-Object { Test-Path "$_\include\openssl\ssl.h" } | Select-Object -First 1
+          }
+          if (!$openssl) { throw 'OpenSSL headers not found' }
+          $ssl = Get-ChildItem "$openssl\lib" -Recurse -Filter libssl.lib | Where-Object { $_.FullName -notmatch 'Win32|x86\\|\\static\\|\\MDd\\|\\MTd\\' } | Sort-Object @{Expression={if ($_.FullName -match '\\MD\\') {0} else {1}}},FullName | Select-Object -First 1
+          $crypto = if ($ssl) { Join-Path $ssl.DirectoryName 'libcrypto.lib' }
+          if (!$ssl -or !(Test-Path $crypto)) { throw 'OpenSSL x64 import libraries not found' }
+          @(
+            "BOOST_ROOT=$boost",
+            "BOOST_LIBRARYDIR=$($boostlib.FullName)",
+            "MYSQL_ROOT=$mysql",
+            "OPENSSL_ROOT_DIR=$openssl",
+            "OPENSSL_SSL_LIBRARY=$($ssl.FullName)",
+            "OPENSSL_CRYPTO_LIBRARY=$crypto"
+          ) | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Boost: $boost / $($boostlib.FullName)"
+          Write-Host "MySQL: $mysql"
+          Write-Host "OpenSSL: $openssl / $($ssl.FullName)"
+          Get-PSDrive -PSProvider FileSystem
+
+      - name: Configure and compile x64 Release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools not found' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $envDump = cmd.exe /d /s /c "`"`"$vcvars`" && set`""
+          if ($LASTEXITCODE) { throw 'vcvars64 failed' }
+          foreach ($line in $envDump) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1],$Matches[2],'Process')
+            }
+          }
+          where.exe cl
+          if ($LASTEXITCODE) { throw 'MSVC environment not initialized' }
+          $dest = Join-Path $env:ROOT 'dist'
+          $args = @(
+            '-S','source','-B','build','-G','Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DMODULES=static',
+            '-DSCRIPTS=static',
+            '-DAPPS_BUILD=all',
+            '-DTOOLS_BUILD=none',
+            '-DBUILD_TESTING=OFF',
+            '-DBoost_USE_STATIC_LIBS=ON',
+            "-DCMAKE_INSTALL_PREFIX=$dest",
+            "-DBOOST_ROOT=$env:BOOST_ROOT",
+            "-DBOOST_LIBRARYDIR=$env:BOOST_LIBRARYDIR",
+            "-DMYSQL_INCLUDE_DIR=$env:MYSQL_ROOT/include",
+            "-DMYSQL_LIBRARY=$env:MYSQL_ROOT/lib/libmysql.lib",
+            "-DMYSQL_EXECUTABLE=$env:MYSQL_ROOT/bin/mysql.exe",
+            "-DOPENSSL_ROOT_DIR=$env:OPENSSL_ROOT_DIR",
+            "-DOPENSSL_INCLUDE_DIR=$env:OPENSSL_ROOT_DIR/include",
+            "-DOPENSSL_SSL_LIBRARY=$env:OPENSSL_SSL_LIBRARY",
+            "-DOPENSSL_CRYPTO_LIBRARY=$env:OPENSSL_CRYPTO_LIBRARY"
+          )
+          cmake @args 2>&1 | Tee-Object logs/configure.log
+          if ($LASTEXITCODE) { throw 'CMake configuration failed; see configure.log' }
+          cmake --build build --parallel $env:BUILD_JOBS 2>&1 | Tee-Object logs/build.log
+          if ($LASTEXITCODE) { throw 'Compilation failed; see build.log' }
+          cmake --install build 2>&1 | Tee-Object logs/install.log
+          if ($LASTEXITCODE) { throw 'Installation failed; see install.log' }
+
+      - name: Collect runtime, SQL, configs and source provenance
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:ROOT 'dist'
+          $world = Get-ChildItem $dist -Recurse -Filter worldserver.exe | Select-Object -First 1
+          $auth = Get-ChildItem $dist -Recurse -Filter authserver.exe | Select-Object -First 1
+          if (!$world -or !$auth) { throw 'Expected worldserver.exe and authserver.exe not installed' }
+          if ($world.DirectoryName -ne $auth.DirectoryName) { throw 'Unexpected server layout' }
+          $bin = $world.DirectoryName
+          # Keep exact DLL versions used at build time.
+          $mysqlDll = @("$env:MYSQL_ROOT\lib\libmysql.dll","$env:MYSQL_ROOT\bin\libmysql.dll") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$mysqlDll) { throw 'libmysql.dll not found' }
+          Copy-Item $mysqlDll $bin -Force
+          foreach ($name in @('libcrypto-3-x64.dll','libssl-3-x64.dll')) {
+            $dll = @("$env:OPENSSL_ROOT_DIR\bin\$name","$env:OPENSSL_ROOT_DIR\$name") | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (!$dll) { throw "Required OpenSSL DLL missing: $name" }
+            Copy-Item $dll $bin -Force
+          }
+          $legacy = Get-ChildItem $env:OPENSSL_ROOT_DIR -Recurse -Filter legacy.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($legacy) { Copy-Item $legacy.FullName $bin -Force }
+          # Copy SQL trees in their original relative locations for AC's updater.
+          New-Item -ItemType Directory -Force "$dist\data","$dist\modules","$dist\licenses" | Out-Null
+          Copy-Item 'source/data/sql' "$dist\data" -Recurse -Force
+          foreach ($mod in Get-ChildItem source/modules -Directory) {
+            $out = Join-Path "$dist\modules" $mod.Name
+            foreach ($sub in @('data','sql')) {
+              if (Test-Path "$($mod.FullName)\$sub") {
+                New-Item -ItemType Directory -Force $out | Out-Null
+                Copy-Item "$($mod.FullName)\$sub" $out -Recurse -Force
+              }
+            }
+            $lic = Get-ChildItem $mod.FullName -File | Where-Object { $_.Name -match '^(LICENSE|COPYING)(\.|$)' }
+            if ($lic) {
+              $ld = Join-Path "$dist\licenses" $mod.Name
+              New-Item -ItemType Directory -Force $ld | Out-Null
+              $lic | Copy-Item -Destination $ld
+            }
+          }
+          Get-ChildItem source -File | Where-Object { $_.Name -match '^(LICENSE|COPYING)(\.|$)' } | Copy-Item -Destination "$dist\licenses"
+          Copy-Item logs/source-commits.txt "$dist\SOURCE-COMMITS.txt"
+          @'
+          CUSTOM SPP TEST BUILD - no existing character data or client maps included.
+          This is a source rebuild, not a Trion catalog repack. Do not replace the original folder.
+          Original Phoenix custom SQL and DB configuration are not part of this artifact.
+          Use the existing compatible extracted GameData and independent test databases.
+          Merge new *.conf.dist into your separate test configs before starting.
+          No account passwords are included; default sample config credentials are only examples.
+          Verify startup and modules on your local machine before migration.
+          '@ | Set-Content "$dist\READ-ME-FIRST.txt" -Encoding utf8
+          Get-ChildItem $dist -Recurse -Filter '*.conf.dist' | ForEach-Object FullName
+          Get-ChildItem $bin -File | Select-Object Name,Length
+          Get-FileHash $world.FullName,$auth.FullName -Algorithm SHA256 | Format-Table
+          if (Test-Path "$dist\build") { throw 'Unexpected build cache in artifact' }
+
+      - name: Downloadable Windows server
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wlk-playerbots-windows-${{ inputs.mode }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+      - name: Downloadable diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wlk-build-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 7
