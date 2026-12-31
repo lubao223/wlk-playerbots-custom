@@ -1,0 +1,47 @@
+name: DH source review
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mod-playerbots/azerothcore-wotlk
+          ref: 020e207d73eb66a1b69abce654df262aba905259
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mod-playerbots/mod-playerbots
+          ref: 43b4ac6485330712854280fb476ba8fbf5188350
+          path: bots
+          persist-credentials: false
+      - name: Collect class handling code only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess,shutil,re
+          out=Path('review')
+          out.mkdir()
+          for root in ['core','bots']:
+              sha=subprocess.check_output(['git','-C',root,'rev-parse','HEAD'],text=True)
+              (out/(root+'.txt')).write_text(sha)
+              with (out/(root+'-index.txt')).open('w') as fp:
+                  for p in Path(root,'src').rglob('*'):
+                      if p.suffix not in {'.h','.cpp','.hpp','.inl'}:continue
+                      text=p.read_text(errors='replace')
+                      for i,line in enumerate(text.splitlines(),1):
+                          if re.search(r'MAX_CLASSES|CLASSMASK_ALL_PLAYABLE|CLASS_DRUID|CLASS_DEATH_KNIGHT|CLASS_ROGUE|CLASS_MONK|CLASS_DEMON_HUNTER|CLASS_UNK|classMask',line):
+                              print(p,i,line.strip()[:220],file=fp)
+                      if p.stem in {'SharedDefines','Player','CharacterHandler','ObjectMgr','DBCStores','DBCStructure','AiFactory','PlayerbotFactory','RandomPlayerbotFactory','PlayerbotAI','PlayerbotMgr','Playerbots','StatSystem','CharacterPackets','PlayerStorage','PlayerUpdates'}:
+                          (out/p).parent.mkdir(exist_ok=True,parents=True)
+                          shutil.copyfile(p,out/p)
+              assert (out/(root+'-index.txt')).stat().st_size>0
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DH-source-review
+          path: review/
+          retention-days: 3
